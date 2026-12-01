@@ -36,7 +36,8 @@ To enable automatic login, create `config.json` beside the script:
 ```json
 {
   "username": "your-account",
-  "password": "your-password"
+  "password": "your-password",
+  "server": "your-server"
 }
 ```
 
