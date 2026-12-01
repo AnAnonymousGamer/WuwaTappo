@@ -14,7 +14,6 @@ import mmap
 import os
 from pathlib import Path
 import socket
-import shutil
 import struct
 import subprocess
 import sys
@@ -24,13 +23,13 @@ import uuid
 from urllib.parse import urlsplit, urlencode
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / 'debug'
+DATA = ROOT / 'log'
 STATUS = DATA / 'automation-status.json'
-STOP = DATA / 'automation.stop'
-LOG = ROOT / 'log' / 'automation.log'
+LOG = DATA / 'automation.log'
 MUTEX = 'Local\\WuWaTappoBackgroundAutomation'
 POLICY_KEY = r'SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
 POLICY_NAME = 'WuwaTappo.exe'
+APP_VERSION = '1.0.6'
 APP_IDS = {'cn': 'com.kuro.wuwatappo.cn', 'global': 'com.kuro.wuwatappo.global'}
 CONFIG = ROOT / 'config.json'
 
@@ -58,11 +57,7 @@ BOOTSTRAP = r"""
 (async () => {
   if (window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label !== 'main')
     throw new Error('Not the WuWaTappo main window');
-  const previous = window.__wuwaBackground;
-  if (previous?.version === 11) return previous.snapshot();
-  const prior = previous?.snapshot() || {};
-  if (prior.busy) throw new Error('Wait for the current chest operation before upgrading');
-  previous?.disableAutoLogin?.();
+  if (window.__wuwaBackground) return window.__wuwaBackground.snapshot();
   const urls = [...new Set([
     ...[...document.scripts].map(s => s.src),
     ...performance.getEntriesByType('resource').map(r => r.name)
@@ -85,26 +80,20 @@ BOOTSTRAP = r"""
     const match = [...coreSource.matchAll(/\b([\w$]+) as ([\w$]+)/g)].find(m => m[1] === name);
     return match ? coreModule[match[2]] : undefined;
   }
-  let restoreAuth = exported('bootstrapAuthIfInfoToken');
-  let loginMethods = exported('loginMethods');
-  // CN keeps its login service in a separate lazily imported module.
-  if (!restoreAuth || !loginMethods) {
-    for (const match of coreSource.matchAll(/["'](\.\/useLogin-[\w-]+\.js)["']/g)) {
-      const module = await import(new URL(match[1], coreUrl).href);
-      const namespace = Object.values(module).find(v => v &&
-        typeof v.bootstrapAuthIfInfoToken === 'function' && v.loginMethods);
-      if (namespace) {
-        restoreAuth = namespace.bootstrapAuthIfInfoToken;
-        loginMethods = namespace.loginMethods;
-        break;
-      }
-    }
-  }
-  const getCookie = exported('getCookie');
-  const domesticLogin = exported('Login');
   const isGlobal = exported('isGlobalApp') === true;
   const isDomestic = exported('isDomesticApp') === true;
-  let added = prior.generated_clicks || 0, draws = prior.successful_draws || 0;
+  let auth;
+  if (isDomestic) {
+    const entry = coreSource.match(/import\(["'](\.\/useLogin-[\w-]+\.js)["']\)\.then\(([\w$]+)=>\2\.([\w$]+)\)/);
+    if (!entry) throw new Error('CN v1.0.6 login module not found');
+    auth = (await import(new URL(entry[1], coreUrl).href))[entry[3]];
+  } else if (isGlobal) {
+    auth = {bootstrapAuthIfInfoToken:exported('bootstrapAuthIfInfoToken'), loginMethods:exported('loginMethods')};
+  } else throw new Error('Unknown app region');
+  const restoreAuth = auth.bootstrapAuthIfInfoToken;
+  const loginMethods = auth.loginMethods;
+  const getCookie = exported('getCookie');
+  let added = 0, draws = 0;
   let lastDrawAttempt = 0, busy = false;
   // Secrets leave this closure only through exportSession for local DPAPI storage.
   let session = null, binding = null, authPending = false, autoLogin = false, manualLogout = false;
@@ -120,7 +109,8 @@ BOOTSTRAP = r"""
   let observedDrawSpend = Number(store.userInfo?.total_click_consume || 0);
   let synthesisState = 'disabled', synthesisError = null;
   let synthesisCollection = [];
-  let enhanced = prior.successful_enhance || 0, sameTier = prior.successful_same_tier || 0;
+  let collectionPending = false, collectionNext = 0;
+  let enhanced = 0, sameTier = 0;
   const synthesisFns = Object.fromEntries(['getBagList', 'normalizeBagList', 'atlas',
     'normalizeAtlasList', 'normalizeBagRarity', 'compareBagRarityOrder',
     'sortBagAppearancesByRarityAndCollect', 'unwrapApiData', 'synthesisAtlas',
@@ -194,6 +184,7 @@ BOOTSTRAP = r"""
     const account = store.isLoggedIn ? JSON.stringify(currentBinding()) : null;
     const spent = Number(store.userInfo?.total_click_consume || 0);
     if (account !== observedDrawAccount || spent < observedDrawSpend) {
+      synthesisCollection = []; collectionNext = 0;
       synthesisTrigger++; synthesisNext = null; synthesisState = 'waiting_draw';
     } else if (account !== null && Number.isFinite(spent) && spent > observedDrawSpend) {
       // The app updates this counter after a successful chest claim, including
@@ -235,9 +226,10 @@ BOOTSTRAP = r"""
     const f = synthesisFns, types = new Map();
     // The client's atlas matches normalized asset_name first, then asset_id.
     // asset_code can be shared by different skins; it is not an ownership key.
-    const names = new Set(), ids = new Set();
+    const names = new Set(), ids = new Set(), duplicates = new Map();
     for (const item of items) {
       const prefix = synthesisType(item) + ':' + f.normalizeBagRarity(item.rarity) + ':';
+      duplicates.set(prefix, (duplicates.get(prefix) || 0) + Math.max(0, item.quantity - 1));
       if (assetName(item)) names.add(prefix + assetName(item));
       ids.add(prefix + item.asset_id);
     }
@@ -257,15 +249,34 @@ BOOTSTRAP = r"""
     return [...types].map(([type, tiers]) => {
       const progress = [...tiers].sort(([a],[b]) => f.compareBagRarityOrder(a,b)).map(([rarity, entries]) => {
         const owned = [...entries.values()].filter(Boolean).length;
-        return {rarity, total:entries.size, owned, complete:owned === entries.size};
+        const duplicated = duplicates.get(type + ':' + rarity + ':') || 0;
+        return {rarity, total:entries.size, owned, duplicated, complete:owned === entries.size};
       });
       return {type, complete:progress.every(t => t.complete), tiers:progress};
     });
   }
+  async function initializeCollection() {
+    if (synthesisCollection.length || collectionPending || busy || !synthesisAllowed() ||
+        Date.now() < collectionNext) return;
+    const account = JSON.stringify(currentBinding());
+    collectionPending = true; collectionNext = Date.now() + 30000;
+    try {
+      const f = synthesisFns;
+      const items = f.normalizeBagList(f.unwrapApiData(await f.getBagList()));
+      const catalog = f.normalizeAtlasList(f.unwrapApiData(await f.atlas()));
+      if (!catalog.length) throw new Error('Atlas unavailable');
+      if (!synthesisAllowed() || account !== JSON.stringify(currentBinding())) return;
+      synthesisGroups(items);
+      synthesisCollection = collectionProgress(items, catalog);
+      synthesisError = null;
+    } catch (error) {
+      synthesisError = Number.isFinite(Number(error?.code)) ? Number(error.code) : 'request_failed';
+    } finally { collectionPending = false; }
+  }
   function synthesisPlan(items, catalog, options) {
     const groups = synthesisGroups(items), f = synthesisFns;
     const typeOrder = [...new Set(catalog.length ? catalog.map(synthesisType) : groups.map(g => g.type))];
-    synthesisCollection = options.auto ? collectionProgress(items, catalog) : [];
+    if (catalog.length) synthesisCollection = collectionProgress(items, catalog);
     const candidates = [];
     for (const group of groups) {
       let mode = options.same_tier ? 'same_tier' : 'enhance';
@@ -376,6 +387,7 @@ BOOTSTRAP = r"""
     if (!store.isLoggedIn || !autoLogin || authPending) return;
     binding = currentBinding() || binding;
     authState = 'ready'; authFailures = 0; authError = null;
+    if (isDomestic) { session = null; return; }
     const user = store.userInfo;
     try {
       const sdk = JSON.parse(localStorage.getItem('__KrSDK_USER_INFO__') || 'null');
@@ -395,17 +407,10 @@ BOOTSTRAP = r"""
       if (isGlobal && typeof loginMethods?.handleForeignLogin === 'function') {
         const accessToken = sdk.access_token || localStorage.getItem('__KrSDK_USER_TOKEN__');
         if (!accessToken) { session = null; return; }
-        session = {kind:'global', playerId, serverId, query,
+        session = {playerId, serverId, query,
           info:{cuid:String(sdk.cuid), puid:String(sdk.puid || sdk.cuid), channelId,
                 userId:String(sdk.userId || sdk.userName || sdk.cuid),
                 userName:String(sdk.userName || sdk.userId || ''), accessToken}};
-      } else if (isDomestic && typeof domesticLogin === 'function' &&
-                 typeof loginMethods?.afterLogin === 'function' && sdk.sdk_openid != null) {
-        const accessToken = sdk.token || localStorage.getItem('__KrSDK_USER_TOKEN__');
-        if (!accessToken) { session = null; return; }
-        session = {kind:'cn', playerId, serverId, query,
-          info:{cuid:String(sdk.cuid), puid:String(sdk.sdk_openid), channelId,
-                userId:String(sdk.sdk_openid), userName:String(sdk.username || ''), accessToken}};
       } else session = null;
     } catch { session = null; }
   }
@@ -467,24 +472,17 @@ BOOTSTRAP = r"""
       if (typeof getCookie === 'function' && getCookie('infoToken') && typeof restoreAuth === 'function') {
         await restoreAuth({emitLoginSuccess:true});
         if (store.isLoggedIn) {
-          if (session && !matchesSession(session)) {
+          if (binding && JSON.stringify(currentBinding()) !== JSON.stringify(binding)) {
             accountMismatch = true; autoLogin = false; session = null; authState = 'account_mismatch'; return;
           }
           authRecoveries++; authState = 'ready'; return;
         }
         if (getCookie('infoToken')) throw new Error('Session restore temporarily unavailable');
       }
-      if (!session) { authState = 'waiting_user'; nextAuth = Infinity; return; }
+      if (!isGlobal || !session) { authState = 'waiting_user'; nextAuth = Infinity; return; }
       const saved = session;
       if (manualLogout || !autoLogin) return;
-      if (saved.kind === 'global') {
-        await loginMethods.handleForeignLogin(saved.info, saved.playerId, saved.serverId);
-      } else {
-        const i = saved.info;
-        const response = await domesticLogin(i.cuid, i.puid, i.channelId, i.userId,
-          i.userName, i.accessToken, 'sdk', saved.playerId, saved.serverId, 1);
-        await loginMethods.afterLogin(response);
-      }
+      await loginMethods.handleForeignLogin(saved.info, saved.playerId, saved.serverId);
       if (!store.isLoggedIn) throw new Error('Login did not restore the account');
       if (!matchesSession(saved)) {
         accountMismatch = true; autoLogin = false; session = null; authState = 'account_mismatch'; return;
@@ -555,7 +553,7 @@ BOOTSTRAP = r"""
   function originalHandler(element) {
     // Vue's event invoker is keyed by Symbol('_vei') in this installed build.
     for (const key of Reflect.ownKeys(element)) {
-      if (String(key) !== '_vei' && String(key) !== 'Symbol(_vei)') continue;
+      if (typeof key !== 'symbol' || key.description !== '_vei') continue;
       const events = element[key];
       const value = events?.onClick?.value;
       if (typeof value === 'function') return value;
@@ -584,7 +582,7 @@ BOOTSTRAP = r"""
       const button = [...document.querySelectorAll('button.reward-btn')].find(e => !e.disabled);
       if (button) {
         const handler = originalHandler(button);
-        if (!handler) throw new Error('Original reward handler not found; no fallback click is used');
+        if (!handler) throw new Error('Original reward handler not found');
         lastDrawAttempt = Date.now();
         busy = true;
         const spentBefore = Number(store.userInfo?.total_click_consume || 0);
@@ -599,6 +597,7 @@ BOOTSTRAP = r"""
       }
     }
     beginSynthesis(synthesis);
+    await initializeCollection();
     return snapshot();
   }
   function disableAutoLogin() {
@@ -638,7 +637,7 @@ BOOTSTRAP = r"""
           accountMismatch = true; authState = 'account_mismatch'; return;
         }
         binding = selected;
-        session = {kind:'global',info,query,playerId:selected.playerId,serverId:selected.serverId};
+        session = {info,query,playerId:selected.playerId,serverId:selected.serverId};
         authRecoveries++; authFailures = 0; authError = null; authState = 'ready';
       } catch (error) { retryAuth(error); }
       finally {
@@ -662,7 +661,7 @@ BOOTSTRAP = r"""
     });
     return true;
   }
-  window.__wuwaBackground = {version:11, snapshot, tick, disableAutoLogin, stopAutomation,
+  window.__wuwaBackground = {snapshot, tick, disableAutoLogin, stopAutomation,
     configureAuth, exportSession, beginPasswordLogin, beginUpdate, getItemEvents, ackItemEvents};
   return snapshot();
 })()
@@ -716,9 +715,11 @@ def load_session(cn, key):
     if not key:
         return None
     try:
-        target = DATA / ('session-cn.bin' if cn else 'session-global.bin')
-        record = json.loads(protect_session(target.read_bytes(), True))
-        if isinstance(record, dict) and record.get('key') == key and record.get('cn') is cn:
+        encoded = read_runtime().get('session_cn' if cn else 'session_global')
+        if not encoded:
+            return None
+        record = json.loads(protect_session(base64.b64decode(encoded), True))
+        if record.get('key') == key and record.get('cn') is cn:
             return record.get('session')
     except (OSError, ValueError, RuntimeError):
         pass
@@ -726,14 +727,11 @@ def load_session(cn, key):
 
 
 def save_session(cn, key, session):
-    target = DATA / ('session-cn.bin' if cn else 'session-global.bin')
-    if not key or not session:
-        target.unlink(missing_ok=True)
-        return
-    record = json.dumps({'key': key, 'cn': cn, 'session': session}).encode()
-    tmp = target.with_suffix('.tmp')
-    tmp.write_bytes(protect_session(record))
-    tmp.replace(target)
+    value = None
+    if key and session:
+        record = json.dumps({'key': key, 'cn': cn, 'session': session}).encode()
+        value = base64.b64encode(protect_session(record)).decode('ascii')
+    update_runtime(**{'session_cn' if cn else 'session_global': value})
 
 
 class LoginRequired(RuntimeError):
@@ -743,12 +741,13 @@ class LoginRequired(RuntimeError):
 
 
 def login_device_id():
-    path = DATA / 'login-device-id.txt'
-    try:
-        return str(uuid.UUID(path.read_text(encoding='ascii').strip()))
-    except (OSError, ValueError):
-        value = str(uuid.uuid4())
-        path.write_text(value, encoding='ascii')
+    with status_document(write=True) as document:
+        runtime = document.setdefault('_runtime', {})
+        try:
+            value = str(uuid.UUID(runtime.get('login_device_id', '')))
+        except ValueError:
+            value = str(uuid.uuid4())
+        runtime['login_device_id'] = value
         return value
 
 
@@ -803,13 +802,73 @@ def sdk_password_login(credentials, opener=None):
             'userName': str(account.get('username', ''))}
 
 
+@contextmanager
+def status_document(write=False):
+    # A named OS mutex protects both status updates and stop requests without a lock file.
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    name = MUTEX + 'Status' + hashlib.sha256(str(STATUS.resolve()).encode()).hexdigest()[:16]
+    handle = kernel.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    try:
+        result = kernel.WaitForSingleObject(handle, 10000)
+        if result not in (0, 0x80):
+            raise RuntimeError('Status file is busy')
+        acquired = True
+        try:
+            document = json.loads(STATUS.read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            document = {}
+        if not isinstance(document, dict):
+            raise ValueError('Invalid status file')
+        yield document
+        if write:
+            STATUS.parent.mkdir(exist_ok=True)
+            payload = json.dumps(document, ensure_ascii=False, indent=2).encode('utf-8')
+            with STATUS.open('r+b' if STATUS.exists() else 'w+b') as stream:
+                stream.write(payload)
+                stream.truncate()
+                stream.flush()
+                os.fsync(stream.fileno())
+    finally:
+        if acquired:
+            kernel.ReleaseMutex(handle)
+        close_handle(handle)
+
+
+def read_runtime():
+    with status_document() as document:
+        return document.get('_runtime', {})
+
+
+def update_runtime(**values):
+    with status_document(write=True) as document:
+        runtime = document.setdefault('_runtime', {})
+        for key, value in values.items():
+            if value is None:
+                runtime.pop(key, None)
+            else:
+                runtime[key] = value
+
+
+def stop_requested():
+    return read_runtime().get('stop_requested', False)
+
+
 def write_status(**values):
     values['updated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
     values['pid'] = os.getpid()
     values['elevated'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
-    tmp = STATUS.with_suffix('.tmp')
-    tmp.write_text(json.dumps(values, ensure_ascii=False, indent=2), encoding='utf-8')
-    tmp.replace(STATUS)
+    with status_document(write=True) as document:
+        runtime = document.get('_runtime', {})
+        document.clear()
+        document.update(values)
+        document['_runtime'] = runtime
 
 
 class ItemLogHandler(logging.FileHandler):
@@ -891,10 +950,9 @@ def debug_flags(port):
 def temporary_debug_policy(port):
     """Restore the exact per-app registry value, even if startup fails."""
     import winreg
-    backup_path = DATA / 'debug-policy-backup.json'
     with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, POLICY_KEY, 0,
                            winreg.KEY_READ | winreg.KEY_WRITE) as key:
-        # Recover an interrupted previous startup before making a new backup.
+        # Restore the registry value if an earlier startup was interrupted.
         def restore(record):
             if record['exists']:
                 winreg.SetValueEx(key, POLICY_NAME, 0, record['kind'], record['value'])
@@ -903,18 +961,17 @@ def temporary_debug_policy(port):
                     winreg.DeleteValue(key, POLICY_NAME)
                 except FileNotFoundError:
                     pass
-        if backup_path.exists():
-            previous = json.loads(backup_path.read_text(encoding='utf-8'))
-            if not previous.get('restored', False):
-                restore(previous)
+        previous = read_runtime().get('debug_policy')
+        if previous:
+            restore(previous)
         try:
             value, kind = winreg.QueryValueEx(key, POLICY_NAME)
             if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
                 raise RuntimeError('Unexpected existing WebView2 policy type')
-            record = dict(exists=True, value=value, kind=kind, restored=False)
+            record = dict(exists=True, value=value, kind=kind)
         except FileNotFoundError:
-            record = dict(exists=False, value=None, kind=None, restored=False)
-        backup_path.write_text(json.dumps(record), encoding='utf-8')
+            record = dict(exists=False, value=None, kind=None)
+        update_runtime(debug_policy=record)
         try:
             winreg.SetValueEx(key, POLICY_NAME, 0, winreg.REG_SZ, debug_flags(port))
             yield
@@ -927,8 +984,7 @@ def temporary_debug_policy(port):
             expected = (record['value'], record['kind']) if record['exists'] else None
             if actual != expected:
                 raise RuntimeError('Registry restoration verification failed')
-            record['restored'] = True
-            backup_path.write_text(json.dumps(record), encoding='utf-8')
+            update_runtime(debug_policy=None)
 
 
 def app_processes(executable):
@@ -1019,10 +1075,12 @@ def process_is_elevated(pid):
 
 
 def app_identity(executable):
+    if file_version(executable) != APP_VERSION + '.0':
+        raise RuntimeError(f'WuWaTappo {APP_VERSION} is required: {executable}')
     with executable.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        for identifier in APP_IDS.values():
-            if data.find((identifier + 'index.html').encode()) >= 0:
-                return identifier
+        identifiers = [identifier for identifier in APP_IDS.values() if data.find(identifier.encode()) >= 0]
+        if len(identifiers) == 1:
+            return identifiers[0]
     raise RuntimeError(f'Cannot identify the application variant: {executable}')
 
 
@@ -1092,11 +1150,8 @@ def ensure_port_free(port):
 
 
 def read_status():
-    try:
-        value = json.loads(STATUS.read_text(encoding='utf-8'))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    with status_document() as document:
+        return {key: value for key, value in document.items() if key != '_runtime'}
 
 
 def active_port():
@@ -1129,11 +1184,6 @@ def setup_app(args):
     if connection_ready(args.port, identifier):
         return
     ensure_port_free(args.port)
-    cache = Path(os.environ['APPDATA']) / identifier
-    backup = DATA / 'backup-before-automation' / identifier / time.strftime('%Y%m%d-%H%M%S')
-    backup.mkdir(parents=True, exist_ok=True)
-    for path in cache.glob('*.dat'):
-        shutil.copy2(path, backup / path.name)
     with temporary_debug_policy(args.port):
         terminate_app(executable)
         # Give the old WebView browser time to release its user-data directory.
@@ -1213,7 +1263,7 @@ def ensure_connection(args):
 
 
 def stop_all(args):
-    STOP.touch()
+    update_runtime(stop_requested=True)
     deadline = time.monotonic() + 40
     while worker_running() and time.monotonic() < deadline:
         time.sleep(0.2)
@@ -1415,16 +1465,12 @@ def installer_running():
 class UpdateGuard:
     def __init__(self, executable, clock=time.time):
         self.executable, self.clock = executable, clock
-        self.path = DATA / 'update-state.json'
         self.record = None
         self.next_attempt = 0
-        try:
-            value = json.loads(self.path.read_text(encoding='utf-8'))
-            if (isinstance(value, dict) and value.get('executable') == executable and value.get('active') and
-                    isinstance(value.get('started'), (int, float)) and math.isfinite(value['started'])):
-                self.record = value
-        except (OSError, ValueError):
-            pass
+        value = read_runtime().get('update')
+        if (isinstance(value, dict) and value.get('executable') == executable and value.get('active') and
+                isinstance(value.get('started'), (int, float)) and math.isfinite(value['started'])):
+            self.record = value
 
     def begin(self):
         self.record = dict(active=True, executable=self.executable,
@@ -1432,9 +1478,7 @@ class UpdateGuard:
         self.persist()
 
     def persist(self):
-        tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(self.record), encoding='utf-8')
-        tmp.replace(self.path)
+        update_runtime(update=self.record)
 
     def finish(self, result):
         if self.record:
@@ -1470,7 +1514,7 @@ def run_worker(args, mutex=None):
     mutex = mutex or acquire_mutex()
     executable = str(locate_app(args.exe, args.cn))
     identifier = app_identity(Path(executable))
-    STOP.unlink(missing_ok=True)
+    update_runtime(stop_requested=False)
     client = None
     started = time.monotonic()
     last_report = 0.0
@@ -1488,7 +1532,7 @@ def run_worker(args, mutex=None):
     guard = UpdateGuard(executable)
     try:
         write_status(state='connecting', frequency=args.frequency, port=args.port, executable=executable)
-        while not STOP.exists():
+        while not stop_requested():
             if args.duration and time.monotonic() - started >= args.duration:
                 break
             try:
@@ -1537,7 +1581,7 @@ def run_worker(args, mutex=None):
                         try:
                             sdk = sdk_password_login(credentials)
                             # A removed/changed config or stop request cancels the pending result.
-                            if not STOP.exists() and credential_key(login_config()) == key:
+                            if not stop_requested() and credential_key(login_config()) == key:
                                 accepted = client.evaluate('window.__wuwaBackground.beginPasswordLogin(' + json.dumps(sdk) + ')')
                                 password_state = 'restoring_role' if accepted else 'cancelled'
                             sdk = None
@@ -1565,7 +1609,7 @@ def run_worker(args, mutex=None):
                                  password_login_state=password_state, **current)
                     last_report = time.monotonic()
                 wait_until = before + 1.0 / args.frequency
-                while not STOP.exists() and time.monotonic() < wait_until:
+                while not stop_requested() and time.monotonic() < wait_until:
                     time.sleep(min(0.1, max(0, wait_until - time.monotonic())))
             except (OSError, ValueError, RuntimeError) as exc:
                 if client is not None:
@@ -1585,7 +1629,7 @@ def run_worker(args, mutex=None):
                         write_status(state='waiting_connection', port=args.port, executable=executable,
                                      restart_error=type(recovery_error).__name__, **current)
                 for _ in range(min(300, 20 * failures)):
-                    if STOP.exists():
+                    if stop_requested():
                         break
                     time.sleep(0.1)
     except KeyboardInterrupt:
@@ -1689,7 +1733,6 @@ def main():
     if os.name != 'nt':
         parser.error('Windows is required')
     DATA.mkdir(exist_ok=True)
-    LOG.parent.mkdir(exist_ok=True)
     previous = read_status()
     if args.command in ('stop', 'status') and not args.exe and not args.cn:
         args.exe = previous.get('executable')
@@ -1737,7 +1780,7 @@ def main():
         run_worker(args, mutex)
     finally:
         # An external stop owns shutdown when its stop marker is present.
-        if not STOP.exists():
+        if not stop_requested():
             stop_all(args)
 
 
