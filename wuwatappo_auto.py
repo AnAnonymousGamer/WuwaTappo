@@ -75,8 +75,8 @@ BOOTSTRAP = r"""
     locked = lockExport ? module[lockExport[1]] : null;
     break;
   }
-  if (!store || typeof store.incrementLocalClickCount !== 'function' || !locked)
-    throw new Error('Unsupported app build: original click action not found');
+  if (!store || !locked)
+    throw new Error('Unsupported app build: main store or update lock unavailable');
   function exported(name) {
     const match = [...coreSource.matchAll(/\b([\w$]+) as ([\w$]+)/g)].find(m => m[1] === name);
     return match ? coreModule[match[2]] : undefined;
@@ -85,6 +85,8 @@ BOOTSTRAP = r"""
     constructor(auth) {
       this.restoreAuth = auth.bootstrapAuthIfInfoToken;
       this.loginMethods = auth.loginMethods;
+      this.emit = exported('emit');
+      if (typeof this.emit !== 'function') throw new Error('App event emitter unavailable');
       this.api = Object.fromEntries(['getBagList', 'normalizeBagList', 'atlas',
         'normalizeAtlasList', 'normalizeBagRarity', 'compareBagRarityOrder',
         'sortBagAppearancesByRarityAndCollect', 'unwrapApiData', 'synthesisAtlas',
@@ -101,7 +103,7 @@ BOOTSTRAP = r"""
       return !!store.isLoggedIn;
     }
 
-    incrementClick() { store.incrementLocalClickCount(); }
+    clap() { return this.emit('global-clap-mouse'); }
 
     async readInventory() {
       return this.api.normalizeBagList(this.api.unwrapApiData(await this.api.getBagList()));
@@ -634,7 +636,7 @@ BOOTSTRAP = r"""
     observeDraw();
     if (locked() || updatePending || busy) return snapshot();
     if (!store.isLoggedIn || (autoLogin && !client.acceptsServer(currentBinding()?.serverId)) || authPending || ['account_mismatch','role_selection_required'].includes(authState)) return snapshot();
-    client.incrementClick();
+    await client.clap();
     added++;
     // Let Vue update button readiness before invoking its handler.
     await Promise.resolve();
