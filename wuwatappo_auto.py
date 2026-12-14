@@ -210,7 +210,8 @@ BOOTSTRAP = r"""
 
   const client = await REGION_BRIDGE;
   const synthesisFns = client.api;
-  let added = 0, draws = 0;
+  const clicksPerDraw = 1000;
+  let draws = 0, reportPending = false;
   let lastDrawAttempt = 0, busy = false;
   // Secrets leave this closure only through exportSession for local DPAPI storage.
   let session = null, binding = null, authPending = false, autoLogin = false;
@@ -297,12 +298,14 @@ BOOTSTRAP = r"""
     const account = store.isLoggedIn ? JSON.stringify(currentBinding()) : null;
     const spent = Number(store.userInfo?.total_click_consume || 0);
     if (account !== observedDrawAccount || spent < observedDrawSpend) {
+      reportPending = false;
       synthesisCollection = []; collectionNext = 0;
       synthesisTrigger++; synthesisNext = null; synthesisState = 'waiting_draw';
     } else if (account !== null && Number.isFinite(spent) && spent > observedDrawSpend) {
       // The app updates this counter after a successful chest claim, including
       // manual claims. Initial historical totals never arm synthesis.
       synthesisTrigger++; synthesisNext = Date.now() + 30000;
+      reportPending = true;
       synthesisState = 'waiting_after_draw'; synthesisError = null;
     }
     observedDrawAccount = account; observedDrawSpend = spent;
@@ -368,9 +371,9 @@ BOOTSTRAP = r"""
       return {type, complete:progress.every(t => t.complete), tiers:progress};
     });
   }
-  async function initializeCollection() {
-    if (synthesisCollection.length || collectionPending || busy || !synthesisAllowed() ||
-        Date.now() < collectionNext) return;
+  async function refreshCollection(force = false) {
+    if (collectionPending || busy || !synthesisAllowed() ||
+        (!force && (synthesisCollection.length || Date.now() < collectionNext))) return;
     const account = JSON.stringify(currentBinding());
     collectionPending = true; collectionNext = Date.now() + 30000;
     try {
@@ -450,6 +453,7 @@ BOOTSTRAP = r"""
         const result = await client.synthesize(mode, ids);
         queueItemEvent(mode === 'enhance' ? 'ten2one' : 'five2one', result, items, materials, catalog);
         if (mode === 'enhance') enhanced++; else sameTier++;
+        reportPending = true;
         observeDraw();
         if (trigger === synthesisTrigger) {
           synthesisState = 'ready'; synthesisNext = Date.now() + 30000;
@@ -596,33 +600,33 @@ BOOTSTRAP = r"""
   }
   function snapshot() {
     return {
-      logged_in: !!store.isLoggedIn,
-      update_locked: !!locked(),
-      available_clicks: Number(store.totalClickCount),
-      cumulative_clicks: Number(store.cumulativeClickCount),
-      local_clicks: Number(store.localClickCount),
-      generated_clicks: added,
-      successful_draws: draws,
-      auto_login: autoLogin,
-      login_state: authState,
-      login_attempts: authAttempts,
-      login_recoveries: authRecoveries,
-      login_cached_session: !!session,
-      login_error_code: authError,
-      password_login_supported: Boolean(client.passwordSupported),
-      update_phase: updatePhase,
-      update_percent: updatePercent,
-      update_error: updateError,
-      synthesis_state: synthesisState,
-      synthesis_error: synthesisError,
-      synthesis_collection: synthesisCollection,
-      synthesis_due_in: synthesisNext === null ? null : Math.max(0, Math.ceil((synthesisNext - Date.now()) / 1000)),
-      item_log_error: itemLogError,
-      successful_enhance: enhanced,
-      successful_same_tier: sameTier,
-      cooldowns: [...document.querySelectorAll('.reward-countdown__text')].map(e => e.textContent.trim()),
-      ready_chests: [...document.querySelectorAll('button.reward-btn')].filter(e => !e.disabled).length,
-      busy
+      system: {busy},
+      login: {
+        logged_in: !!store.isLoggedIn,
+        auto: autoLogin,
+        state: authState,
+        attempts: authAttempts,
+        recoveries: authRecoveries,
+        cached_session: !!session,
+        error_code: authError,
+        password_supported: Boolean(client.passwordSupported)
+      },
+      activity: {
+        available_clicks: Number(store.totalClickCount),
+        cumulative_clicks: Number(store.cumulativeClickCount),
+        total_draws: Math.floor(Number(store.userInfo?.total_click_consume || 0) / clicksPerDraw),
+        cooldowns: [...document.querySelectorAll('.reward-countdown__text')].map(e => e.textContent.trim()),
+        ready_chests: [...document.querySelectorAll('button.reward-btn')].filter(e => !e.disabled).length
+      },
+      statistics: {draws, enhance: enhanced, same_tier: sameTier},
+      synthesis: {
+        state: synthesisState,
+        due_in: synthesisNext === null ? null : Math.max(0, Math.ceil((synthesisNext - Date.now()) / 1000)),
+        error: synthesisError,
+        collection: synthesisCollection
+      },
+      update: {locked: !!locked(), phase: updatePhase, percent: updatePercent, error: updateError},
+      _error: itemLogError ? {logging: itemLogError} : {}
     };
   }
   function login() {
@@ -630,18 +634,27 @@ BOOTSTRAP = r"""
     return {logged_in:!!store.isLoggedIn, login_state:authState, update_locked:!!locked(),
       password_login_supported:Boolean(client.passwordSupported)};
   }
-  async function tick(synthesis) {
+  async function report() {
+    await itemLogPending;
+    await refreshCollection(true);
+    reportPending = false;
+    return {...snapshot(), report: true};
+  }
+  async function tick(synthesis, starting = false) {
     if ([synthesis.enhance, synthesis.same_tier, synthesis.auto].filter(Boolean).length > 1)
       throw new Error('Synthesis modes are mutually exclusive');
     if (synthesisStopped) return snapshot();
     observeDraw();
     if (locked() || updatePending || busy) return snapshot();
     if (!store.isLoggedIn || (autoLogin && !client.acceptsServer(currentBinding()?.serverId)) || authPending || ['account_mismatch','role_selection_required'].includes(authState)) return snapshot();
+    if (starting || reportPending) {
+      if (synthesisNext === null || (!synthesis.enhance && !synthesis.same_tier && !synthesis.auto)) beginSynthesis(synthesis);
+      return report();
+    }
     await client.clap();
-    added++;
     // Let Vue update button readiness before invoking its handler.
     await Promise.resolve();
-    if (!busy && store.totalClickCount >= 1000 && Date.now() - lastDrawAttempt > 15000) {
+    if (!busy && store.totalClickCount >= clicksPerDraw && Date.now() - lastDrawAttempt > 15000) {
       const button = [...document.querySelectorAll('button.reward-btn')].find(e => !e.disabled);
       if (button) {
         const handler = client.drawHandler(button);
@@ -660,7 +673,9 @@ BOOTSTRAP = r"""
       }
     }
     beginSynthesis(synthesis);
-    await initializeCollection();
+    if (synthesisJob) await synthesisJob;
+    if (reportPending) return report();
+    await refreshCollection();
     return snapshot();
   }
   function exportSession() {
@@ -920,17 +935,18 @@ class ItemLogHandler(logging.FileHandler):
 class RuntimeState:
     def __init__(self, path):
         self.path = path
+        self.name = MUTEX + 'Status' + hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+        # The worker and CLI share live status and stop requests without touching the snapshot file.
+        self.live = mmap.mmap(-1, 1024 * 1024, tagname=self.name + 'Live')
 
     @contextmanager
-    def status_document(self, write=False):
-        # A named OS mutex protects both status updates and stop requests without a lock file.
+    def status_document(self, write=False, persist=False):
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
         kernel.CreateMutexW.restype = wintypes.HANDLE
         kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
-        name = MUTEX + 'Status' + hashlib.sha256(str(self.path.resolve()).encode()).hexdigest()[:16]
-        handle = kernel.CreateMutexW(None, False, name)
+        handle = kernel.CreateMutexW(None, False, self.name)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
         acquired = False
@@ -939,14 +955,20 @@ class RuntimeState:
             if result not in (0, 0x80):
                 raise RuntimeError('Status file is busy')
             acquired = True
-            try:
-                document = json.loads(self.path.read_text(encoding='utf-8-sig'))
-            except FileNotFoundError:
+            size = struct.unpack_from('<I', self.live)[0]
+            if size:
+                document = json.loads(self.live[4:4 + size])
+            elif self.path.exists():
+                document = json.loads(self.path.read_bytes())
+            else:
                 document = {}
             if not isinstance(document, dict):
                 raise ValueError('Invalid status file')
             yield document
             if write:
+                data = json.dumps(document, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                self.live[:4 + len(data)] = struct.pack('<I', len(data)) + data
+            if persist:
                 self.path.parent.mkdir(exist_ok=True)
                 payload = json.dumps(document, ensure_ascii=False, indent=2).encode('utf-8')
                 with self.path.open('r+b' if self.path.exists() else 'w+b') as stream:
@@ -963,15 +985,28 @@ class RuntimeState:
         with self.status_document() as document:
             return document.get('_runtime', {})
 
-    def write_status(self, **values):
-        values['updated_at'] = time.strftime(TIMESTAMP_FORMAT)
-        values['pid'] = os.getpid()
-        values['elevated'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
-        with self.status_document(write=True) as document:
-            runtime = document.get('_runtime', {})
+    def write_status(self, *, state, port, executable, snapshot=None, password_state=None, error=None,
+                     persist=False, **system):
+        snapshot = snapshot or {}
+        status = {
+            'system': {
+                'state': state, 'pid': os.getpid(), 'elevated': bool(ctypes.windll.shell32.IsUserAnAdmin()),
+                'executable': executable, 'port': port, **system, **snapshot.get('system', {}),
+                'updated_at': time.strftime(TIMESTAMP_FORMAT),
+            },
+            'login': dict(snapshot.get('login', {})),
+            'activity': snapshot.get('activity', {}),
+            'statistics': snapshot.get('statistics', {}),
+            'synthesis': snapshot.get('synthesis', {}),
+            'update': snapshot.get('update', {}),
+        }
+        if password_state is not None:
+            status['login']['password_state'] = password_state
+        with self.status_document(write=True, persist=persist) as document:
+            status['_runtime'] = document.get('_runtime', {})
+            status['_error'] = {**snapshot.get('_error', {}), **(error or {})}
             document.clear()
-            document.update(values)
-            document['_runtime'] = runtime
+            document.update(status)
 
     def update_runtime(self, **values):
         with self.status_document(write=True) as document:
@@ -989,8 +1024,12 @@ class RuntimeState:
         with self.status_document() as document:
             return {key: value for key, value in document.items() if key != '_runtime'}
 
+    def read_system(self):
+        with self.status_document() as document:
+            return document.get('system', {})
+
     def active_port(self):
-        port = self.read_status().get('port')
+        port = self.read_system().get('port')
         if type(port) is not int or not 1 <= port <= 65535:
             raise RuntimeError(f'No debug connection available; run {command_hint("start", sys.stderr)} first')
         return port
@@ -1149,13 +1188,13 @@ class UpdateGuard:
             return 'restarting_after_update'
         return None
 
-    def connected(self, snapshot):
+    def connected(self, update):
         if not self.active:
             return
         now = self.clock()
         elapsed = now - self.started
-        phase = snapshot.get('update_phase')
-        version_changed = not snapshot['update_locked'] and file_version(self.executable) != self.version
+        phase = update['phase']
+        version_changed = not update['locked'] and file_version(self.executable) != self.version
         if version_changed or phase == 'failed' or elapsed > 900 or (phase == 'idle' and elapsed > 30):
             self.started = self.version = None
             self.next_attempt = now + 300
@@ -1270,9 +1309,9 @@ class Client(ABC):
             self.save_session(session)
             self.session_digest = digest
 
-    def tick(self):
+    def tick(self, starting=False):
         options = dict(enhance=self.args.enhance, same_tier=self.args.same_tier, auto=self.args.auto)
-        return self.webview.evaluate(f'window.__wuwaBackground.tick({json.dumps(options)})')
+        return self.webview.evaluate(f'window.__wuwaBackground.tick({json.dumps(options)}, {json.dumps(starting)})')
 
     def begin_update(self):
         return self.webview.evaluate('window.__wuwaBackground.beginUpdate()')
@@ -1283,11 +1322,15 @@ class Client(ABC):
     def status(self):
         executable = self.locate_app()
         state = self.state.read_status()
-        recorded = state.get('executable')
+        system = state.setdefault('system', {})
+        recorded = system.get('executable')
         selected = not recorded or Path(recorded) == executable
         if not selected:
-            state = {'state': 'stopped', 'executable': str(executable)}
-        state.update(worker_running=selected and mutex_exists(MUTEX), app_running=bool(processes_for_executable(executable)))
+            system = {'state': 'stopped', 'executable': str(executable)}
+            state = {'system': system}
+        system.update(worker_running=selected and mutex_exists(MUTEX), app_running=bool(processes_for_executable(executable)))
+        if not system['worker_running']:
+            system['state'] = 'stopped'
         return state
 
     def check(self):
@@ -1415,7 +1458,7 @@ class Client(ABC):
     def locate_app(self):
         value = self.args.exe
         if not value and self.args.command in ('status', 'stop'):
-            saved = self.state.read_status().get('executable')
+            saved = self.state.read_system().get('executable')
             if saved and Path(saved).is_file() and self.app_identity(Path(saved)) == self.identifier:
                 value = saved
         candidates = [Path(value)] if value else self.install_candidates()
@@ -1556,7 +1599,7 @@ class Client(ABC):
     def stop_all(self):
         args = self.args
         executable = self.locate_app()
-        active = self.state.read_status().get('executable')
+        active = self.state.read_system().get('executable')
         if mutex_exists(MUTEX) and active and Path(active) != executable:
             raise RuntimeError('The active worker belongs to a different installation')
         self.state.update_runtime(stop_requested=True)
@@ -1668,7 +1711,7 @@ class OSClient(Client):
             self.password_retry = float('inf')
             return
         self.state.write_status(state='recovering_login', port=self.args.port, executable=self.args.exe,
-                     password_login_state='authenticating', **self.webview.evaluate('window.__wuwaBackground.snapshot()'))
+                                password_state='authenticating', snapshot=self.webview.evaluate('window.__wuwaBackground.snapshot()'))
         try:
             sdk = self.sdk_password_login(self.credentials)
             self.password_state = 'cancelled'
@@ -1763,7 +1806,8 @@ class Runner:
         executable = str(client.locate_app())
         self.state.update_runtime(stop_requested=False)
         started = time.monotonic()
-        last_report = 0.0
+        starting = True
+        last_state = None
         failures = 0
         current = {}
         recovery_after = 0.0
@@ -1777,30 +1821,36 @@ class Runner:
                     client.connect()
                     before = time.monotonic()
                     client.login()
-                    current = client.tick()
-                    client.write_item_events()
+                    current = client.tick(starting)
                     failures = 0
-                    guard.connected(current)
-                    if current['update_locked'] and not guard.active and time.time() >= guard.next_attempt:
+                    login, update = current['login'], current['update']
+                    guard.connected(update)
+                    if update['locked'] and not guard.active and time.time() >= guard.next_attempt:
                         if client.begin_update():
                             guard.begin()
                     state = ('updating' if guard.active else
-                             'recovering_login' if current.get('login_state') == 'recovering' else
-                             'waiting_login' if not current['logged_in'] else
-                             'paused_account_mismatch' if current.get('login_state') == 'account_mismatch' else
-                             'waiting_update' if current['update_locked'] else 'running')
-                    if time.monotonic() - last_report >= 5:
+                             'recovering_login' if login['state'] == 'recovering' else
+                             'waiting_login' if not login['logged_in'] else
+                             'paused_account_mismatch' if login['state'] == 'account_mismatch' else
+                             'waiting_update' if update['locked'] else 'running')
+                    report = current.pop('report', False)
+                    if report or state != last_state:
                         self.state.write_status(state=state, frequency=args.frequency, port=args.port, executable=executable,
-                                     password_login_state=client.password_state, **current)
-                        last_report = time.monotonic()
+                                                password_state=client.password_state, snapshot=current, persist=report)
+                        last_state = state
+                        if report:
+                            starting = False
+                    client.write_item_events()
                     wait_until = before + 1.0 / args.frequency
                     while not self.state.stop_requested() and time.monotonic() < wait_until:
                         time.sleep(min(0.1, max(0, wait_until - time.monotonic())))
                 except (OSError, ValueError, RuntimeError) as exc:
                     client.disconnect()
+                    last_state = None
                     failures += 1
-                    self.state.write_status(state='waiting_connection', error=type(exc).__name__,
-                                 retry=failures, port=args.port, executable=executable, **current)
+                    error = {'connection': type(exc).__name__, 'retry': failures}
+                    self.state.write_status(state='waiting_connection', port=args.port, executable=executable,
+                                            error=error, snapshot=current)
                     waiting = guard.waiting()
                     if waiting:
                         self.state.write_status(state=waiting, port=args.port, executable=executable)
@@ -1809,8 +1859,9 @@ class Runner:
                         try:
                             client.ensure_connection()
                         except (OSError, RuntimeError, ValueError) as recovery_error:
+                            error['restart'] = type(recovery_error).__name__
                             self.state.write_status(state='waiting_connection', port=args.port, executable=executable,
-                                         restart_error=type(recovery_error).__name__, **current)
+                                                    error=error, snapshot=current)
                     for _ in range(min(300, 20 * failures)):
                         if self.state.stop_requested():
                             break
@@ -1823,7 +1874,7 @@ class Runner:
             except (OSError, RuntimeError, ValueError):
                 pass
             try:
-                self.state.write_status(state='stopped', port=args.port, executable=executable, **current)
+                self.state.write_status(state='stopped', port=args.port, executable=executable, snapshot=current)
             finally:
                 close_handle(mutex)
 
@@ -1851,7 +1902,7 @@ class Runner:
         while time.monotonic() < deadline:
             if child.poll() is not None:
                 raise RuntimeError(f'Background startup failed (exit code {child.returncode}); run {command_hint("status", sys.stderr)} for details')
-            status = self.state.read_status()
+            status = self.state.read_system()
             if status.get('pid') == child.pid and status.get('state') in (
                     'running', 'waiting_login', 'recovering_login', 'waiting_update',
                     'updating', 'restarting_after_update', 'update_needs_attention', 'paused_account_mismatch'):
