@@ -26,6 +26,7 @@ from urllib.parse import urlsplit, urlencode
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / 'log'
 STATUS = DATA / 'automation-status.json'
+TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
 LOG = DATA / 'automation.log'
 MUTEX = 'Local\\WuWaTappoBackgroundAutomation'
 POLICY_KEY = r'SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
@@ -963,7 +964,7 @@ class RuntimeState:
             return document.get('_runtime', {})
 
     def write_status(self, **values):
-        values['updated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        values['updated_at'] = time.strftime(TIMESTAMP_FORMAT)
         values['pid'] = os.getpid()
         values['elevated'] = bool(ctypes.windll.shell32.IsUserAnAdmin())
         with self.status_document(write=True) as document:
@@ -1188,6 +1189,7 @@ class Client(ABC):
         self.credentials = self.key = None
         self.config_checked = self.session_checked = float('-inf')
         self.configured = False
+        self.was_logged_in = None
         self.session_digest = None
         self.password_retry = self.password_failures = 0
         self.password_state = 'disabled'
@@ -1242,6 +1244,11 @@ class Client(ABC):
             self.webview.evaluate(f'window.__wuwaBackground.configureAuth({arguments})')
             self.configured = True
         state = self.webview.evaluate('window.__wuwaBackground.login()')
+        logged_in = state['logged_in']
+        if logged_in and (self.was_logged_in is False or
+                          (self.was_logged_in is None and 'last_login' not in self.state.read_runtime())):
+            self.state.update_runtime(last_login=time.strftime(TIMESTAMP_FORMAT))
+        self.was_logged_in = logged_in
         if self.credentials and now - self.session_checked >= 10:
             self.persist_session()
             self.session_checked = now
