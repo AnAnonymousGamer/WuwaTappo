@@ -255,12 +255,13 @@ BOOTSTRAP = r"""
       catalog.find(e => synthesisType(e) === synthesisType(item) && assetName(e) && assetName(e) === assetName(item)) || {};
     const field = name => item[name] ?? meta[name] ?? null;
     const type = synthesisType(item) || synthesisType(meta), filename = field('asset_name');
-    return {asset_id:field('asset_id'), asset_code:field('asset_code'),
+    const detail = {asset_id:field('asset_id'), asset_code:field('asset_code'),
       name:exported('resolveAssetDisplayName')?.(type, filename) || null,
       asset_name:filename, asset_type:type || null,
-      rarity:item.rarity_type ?? field('rarity'), role_id:field('role_id'),
-      series_name:field('series_name'), region_code:field('region_code'),
-      star_level:field('star_level'), quantity};
+      rarity:item.rarity_type ?? field('rarity')};
+    if (type === 'character_skin' || type === 'emote') detail.role_id = field('role_id');
+    if (type === 'character_skin') detail.series_name = field('series_name');
+    return {...detail, quantity};
   }
   function queueItemEvent(type, result, inventory, materials = [], catalog = []) {
     const event = {id:itemEventSession + ':' + (++itemEventSequence), time:Date.now(), type,
