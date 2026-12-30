@@ -31,7 +31,6 @@ LOG = DATA / 'automation.log'
 MUTEX = 'Local\\WuWaTappoBackgroundAutomation'
 POLICY_KEY = r'SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
 POLICY_NAME = 'WuwaTappo.exe'
-APP_VERSION = '1.0.6'
 APP_IDS = {'cn': 'com.kuro.wuwatappo.cn', 'global': 'com.kuro.wuwatappo.global'}
 CONFIG = ROOT / 'config.json'
 
@@ -131,7 +130,7 @@ BOOTSTRAP = r"""
   class CNBridge extends AppBridge {
     static async create() {
       const entry = coreSource.match(/import\(["'](\.\/useLogin-[\w-]+\.js)["']\)\.then\(([\w$]+)=>\2\.([\w$]+)\)/);
-      if (!entry) throw new Error('CN v1.0.6 login module not found');
+      if (!entry) throw new Error('CN login module not found');
       return new CNBridge((await import(new URL(entry[1], coreUrl).href))[entry[3]]);
     }
   }
@@ -1425,12 +1424,11 @@ class Client(ABC):
 
     @staticmethod
     def app_identity(executable):
-        if file_version(executable) != APP_VERSION + '.0':
-            raise RuntimeError(f'WuWaTappo {APP_VERSION} is required: {executable}')
         with executable.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            identifiers = [identifier for identifier in APP_IDS.values() if data.find(identifier.encode()) >= 0]
-            if len(identifiers) == 1:
-                return identifiers[0]
+            # The CN build also embeds Global Steam identifiers outside the main window configuration.
+            for identifier in APP_IDS.values():
+                if data.find(identifier.encode() + b'mainindex.html') >= 0:
+                    return identifier
         raise RuntimeError(f'Cannot identify the application variant: {executable}')
 
     def install_candidates(self):
